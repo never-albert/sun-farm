@@ -1,0 +1,903 @@
+import Phaser from 'phaser';
+import { GRID_SIZE, TILE_HEIGHT, TILE_WIDTH } from './config';
+import { gridToWorld, isInGrid, worldToGrid } from './iso';
+import type { GameStore } from './store';
+import { generateProceduralTextures, TEX_SCALE } from './textures';
+import type { BuildableKind, BuildingInstance, CropId } from './types';
+
+export type PlotMenuMode = 'harvest' | 'plant' | 'growing';
+
+export interface PlotMenuPayload {
+  building: BuildingInstance;
+  mode: PlotMenuMode;
+  screenX: number;
+  screenY: number;
+}
+
+export interface SceneCallbacks {
+  onSelectBuilding: (building: BuildingInstance) => void;
+  onOpenPlotMenu: (payload: PlotMenuPayload) => void;
+  onClosePlotMenu: () => void;
+  onOpenOrderBoard: () => void;
+  onOpenBarn: () => void;
+  onPlacementDone: () => void;
+}
+
+interface BuildingVisual {
+  sprite: Phaser.GameObjects.Image;
+  shadow: Phaser.GameObjects.Image | null;
+  label: Phaser.GameObjects.Text;
+  badge: Phaser.GameObjects.Text;
+  currentTexture: string;
+}
+
+interface SpriteSpec {
+  displayWidth: number;
+  anchorY: number;
+  offsetY: number;
+  shadowW?: number;
+  shadowY?: number;
+}
+
+const SPRITE_SCALE = 1 / TEX_SCALE;
+
+function formatSeconds(ms: number): string {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  if (sec < 60) {
+    return sec + 'с';
+  }
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function getSpriteSpec(kind: BuildingInstance['kind']): SpriteSpec {
+  switch (kind) {
+    case 'plot':
+      return { displayWidth: TILE_WIDTH * 1.07, anchorY: 0.64, offsetY: 6 };
+    case 'chicken_pen':
+      return { displayWidth: TILE_WIDTH * 1.38, anchorY: 0.64, offsetY: 8 };
+    case 'cow_pen':
+      return { displayWidth: TILE_WIDTH * 1.42, anchorY: 0.64, offsetY: 8 };
+    case 'barn':
+      return {
+        displayWidth: TILE_WIDTH * 1.68,
+        anchorY: 0.78,
+        offsetY: 16,
+        shadowW: 155,
+        shadowY: 8,
+      };
+    case 'bakery':
+      return {
+        displayWidth: TILE_WIDTH * 1.62,
+        anchorY: 0.78,
+        offsetY: 16,
+        shadowW: 148,
+        shadowY: 8,
+      };
+    case 'order_board':
+      return { displayWidth: 96, anchorY: 0.78, offsetY: 6 };
+    case 'tree':
+      return {
+        displayWidth: 118,
+        anchorY: 0.86,
+        offsetY: 10,
+        shadowW: 84,
+        shadowY: 4,
+      };
+  }
+}
+
+export class FarmScene extends Phaser.Scene {
+  private store: GameStore;
+  private callbacks: SceneCallbacks;
+  private dpr: number;
+  private visuals: Record<string, BuildingVisual> = {};
+  private gridOverlay!: Phaser.GameObjects.Graphics;
+  private selectionGraphics!: Phaser.GameObjects.Graphics;
+  private hoverGraphics!: Phaser.GameObjects.Graphics;
+  private placementKind: BuildableKind | null = null;
+  private hoverTile: { x: number; y: number } | null = null;
+  private selectedPlotTile: { x: number; y: number } | null = null;
+  private inputLocked = false;
+
+  // Touch / drag state
+  private isDragging = false;
+  private dragMoved = false;
+  private dragStartX = 0;
+  private dragStartY = 0;
+  private camStartX = 0;
+  private camStartY = 0;
+  private lastPinchDist: number | null = null;
+  private lastPinchZoom = 1;
+
+  private unsubscribeState?: () => void;
+  private unsubscribeFloating?: () => void;
+
+  constructor(store: GameStore, callbacks: SceneCallbacks, dpr: number) {
+    super('FarmScene');
+    this.store = store;
+    this.callbacks = callbacks;
+    this.dpr = dpr;
+  }
+
+  public preload(): void {
+    const base = import.meta.env.BASE_URL + 'assets/';
+    this.load.image('grass_meadow', base + 'grass_meadow.jpg');
+    this.load.image('scenery_farmhouse', base + 'farmhouse.png');
+    this.load.image('scenery_pond', base + 'pond.png');
+    this.load.image('b_barn', base + 'barn.png');
+    this.load.image('b_bakery', base + 'bakery.png');
+    this.load.image('b_cow_pen', base + 'cow_pen.png');
+    this.load.image('b_chicken_pen', base + 'chicken_pen.png');
+    this.load.image('b_tree', base + 'tree.png');
+    this.load.image('plot_empty', base + 'plot_soil.png');
+    this.load.image('plot_sprout', base + 'plot_sprout.png');
+    this.load.image('plot_wheat_ripe', base + 'plot_wheat.png');
+    this.load.image('plot_strawberry_ripe', base + 'plot_strawberry.png');
+    this.load.image('plot_carrot_ripe', base + 'plot_carrot.png');
+    this.load.image('icon_sickle', base + 'icon_sickle.png');
+    this.load.image('icon_wheat', base + 'icon_wheat.png');
+    this.load.image('icon_strawberry', base + 'icon_strawberry.png');
+    this.load.image('icon_carrot', base + 'icon_carrot.png');
+  }
+
+  public setPlacementMode(kind: BuildableKind | null): void {
+    this.placementKind = kind;
+    this.hoverTile = null;
+    if (kind) {
+      this.setSelectedPlot(null);
+      this.callbacks.onClosePlotMenu();
+    }
+    this.redrawPlacementGrid();
+    this.redrawHighlight();
+  }
+
+  public setInputLocked(locked: boolean): void {
+    this.inputLocked = locked;
+    if (locked) {
+      this.isDragging = false;
+      this.dragMoved = false;
+    }
+  }
+
+  public setSelectedPlot(tile: { x: number; y: number } | null): void {
+    this.selectedPlotTile = tile;
+    this.redrawSelection();
+  }
+
+  public gridToScreen(gx: number, gy: number): { x: number; y: number } {
+    const cam = this.cameras.main;
+    const p = gridToWorld(gx, gy);
+    const wx = p.x;
+    const wy = p.y + TILE_HEIGHT / 2;
+    const sx = (wx - cam.worldView.x) * cam.zoom;
+    const sy = (wy - cam.worldView.y) * cam.zoom;
+    return {
+      x: sx / this.dpr,
+      y: sy / this.dpr,
+    };
+  }
+
+  public getGridAtScreen(clientX: number, clientY: number): { x: number; y: number } | null {
+    if (!this.game || !this.game.canvas) return null;
+    const rect = this.game.canvas.getBoundingClientRect();
+    const px = (clientX - rect.left) * this.dpr;
+    const py = (clientY - rect.top) * this.dpr;
+    const worldPoint = this.cameras.main.getWorldPoint(px, py);
+    const g = worldToGrid(worldPoint.x, worldPoint.y);
+    if (!isInGrid(g.x, g.y)) return null;
+    return g;
+  }
+
+  public playSickleSlash(gx: number, gy: number, cropId: CropId): void {
+    const p = gridToWorld(gx, gy);
+    const cx = p.x;
+    const cy = p.y + TILE_HEIGHT / 2;
+
+    // Animated sickle arc sweep across the crop
+    const sickle = this.add.image(cx - 26, cy - 16, 'icon_sickle');
+    sickle.setDisplaySize(54, 58);
+    sickle.setDepth(950);
+    sickle.setAngle(-55);
+    sickle.setAlpha(0.95);
+
+    this.tweens.add({
+      targets: sickle,
+      x: cx + 28,
+      y: cy + 4,
+      angle: 45,
+      alpha: 0,
+      duration: 280,
+      ease: 'Cubic.easeOut',
+      onComplete: () => {
+        sickle.destroy();
+      },
+    });
+
+    this.playHarvestBurst(gx, gy, cropId);
+    this.bouncePlotAt(gx, gy);
+  }
+
+  public playHarvestBurst(gx: number, gy: number, cropId: CropId): void {
+    const p = gridToWorld(gx, gy);
+    const cx = p.x;
+    const cy = p.y + TILE_HEIGHT / 2 - 8;
+
+    // Little icon flying upward like Hay Day!
+    const iconKey =
+      cropId === 'wheat'
+        ? 'icon_wheat'
+        : cropId === 'strawberry'
+        ? 'icon_strawberry'
+        : 'icon_carrot';
+    const popIcon = this.add.image(cx, cy, iconKey);
+    popIcon.setDisplaySize(34, 34);
+    popIcon.setDepth(960);
+
+    this.tweens.add({
+      targets: popIcon,
+      y: cy - 52,
+      scaleX: popIcon.scaleX * 1.15,
+      scaleY: popIcon.scaleY * 1.15,
+      alpha: 0,
+      duration: 620,
+      ease: 'Cubic.easeOut',
+      onComplete: () => {
+        popIcon.destroy();
+      },
+    });
+
+    // Lightweight golden/crop sparkles (6 dots — super fast on iPad mini 4)
+    const color =
+      cropId === 'wheat' ? 0xffdc38 : cropId === 'strawberry' ? 0xff4545 : 0xff8a24;
+    for (let i = 0; i < 6; i++) {
+      const ang = (Math.PI * 2 * i) / 6 + Math.random() * 0.4;
+      const dist = 18 + Math.random() * 20;
+      const dot = this.add.circle(cx, cy, 3.2, color);
+      dot.setDepth(940);
+      this.tweens.add({
+        targets: dot,
+        x: cx + Math.cos(ang) * dist,
+        y: cy + Math.sin(ang) * dist * 0.6 - 14,
+        alpha: 0,
+        scale: 0.2,
+        duration: 420,
+        ease: 'Quad.easeOut',
+        onComplete: () => dot.destroy(),
+      });
+    }
+  }
+
+  public playPlantBurst(gx: number, gy: number, cropId: CropId): void {
+    const p = gridToWorld(gx, gy);
+    const cx = p.x;
+    const cy = p.y + TILE_HEIGHT / 2;
+
+    const dotColor =
+      cropId === 'wheat' ? 0xffe066 : cropId === 'strawberry' ? 0x72db48 : 0xff9e44;
+    for (let i = 0; i < 5; i++) {
+      const ang = (Math.PI * 2 * i) / 5;
+      const dot = this.add.circle(cx, cy, 2.8, dotColor);
+      dot.setDepth(940);
+      this.tweens.add({
+        targets: dot,
+        x: cx + Math.cos(ang) * 20,
+        y: cy + Math.sin(ang) * 10 - 10,
+        alpha: 0,
+        duration: 340,
+        ease: 'Quad.easeOut',
+        onComplete: () => dot.destroy(),
+      });
+    }
+
+    this.bouncePlotAt(gx, gy);
+  }
+
+  private bouncePlotAt(gx: number, gy: number): void {
+    const b = this.store.getBuildingAt(gx, gy);
+    if (!b) return;
+    const vis = this.visuals[b.id];
+    if (!vis) return;
+    const baseScaleX = vis.sprite.scaleX;
+    const baseScaleY = vis.sprite.scaleY;
+    this.tweens.killTweensOf(vis.sprite);
+    vis.sprite.setScale(baseScaleX * 1.09, baseScaleY * 0.92);
+    this.tweens.add({
+      targets: vis.sprite,
+      scaleX: baseScaleX,
+      scaleY: baseScaleY,
+      duration: 210,
+      ease: 'Back.easeOut',
+    });
+  }
+
+  public centerCamera(): void {
+    const center = gridToWorld(GRID_SIZE / 2 - 0.6, GRID_SIZE / 2 - 1.3);
+    this.cameras.main.centerOn(center.x, center.y - 26);
+    const cssW = window.innerWidth;
+    const cssH = window.innerHeight;
+    const baseZoom = Math.min(cssW / 920, cssH / 580, 1.12);
+    this.cameras.main.setZoom(Math.max(0.62, baseZoom) * this.dpr);
+  }
+
+  public create(): void {
+    generateProceduralTextures(this);
+
+    this.cameras.main.setBackgroundColor('#8ec938');
+    this.input.addPointer(1);
+
+    // Seamless high-detail painterly meadow TileSprite (1 draw call — ultra fast on iPad mini 4!)
+    const meadow = this.add.tileSprite(0, 220, 3200, 2200, 'grass_meadow');
+    meadow.setTileScale(0.55, 0.55);
+    meadow.setDepth(-500);
+
+    this.placeScenicLandmarks();
+
+    this.gridOverlay = this.add.graphics();
+    this.gridOverlay.setDepth(-5);
+
+    this.selectionGraphics = this.add.graphics();
+    this.selectionGraphics.setDepth(45);
+
+    this.hoverGraphics = this.add.graphics();
+    this.hoverGraphics.setDepth(50);
+
+    this.centerCamera();
+    this.setupInput();
+    this.syncBuildings();
+
+    this.unsubscribeState = this.store.onStateChange(() => {
+      this.syncBuildings();
+    });
+
+    this.unsubscribeFloating = this.store.onFloating((ev) => {
+      this.spawnFloatingText(ev.gx, ev.gy, ev.text, ev.color);
+    });
+
+    // Lightweight 500ms timer for countdowns & crop growth stages
+    this.time.addEvent({
+      delay: 500,
+      loop: true,
+      callback: () => {
+        this.updateTimersAndTextures();
+      },
+    });
+
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      if (this.unsubscribeState) this.unsubscribeState();
+      if (this.unsubscribeFloating) this.unsubscribeFloating();
+    });
+  }
+
+  private placeScenicLandmarks(): void {
+    const addPaintedProp = (
+      gx: number,
+      gy: number,
+      key: string,
+      displayW: number,
+      anchorY: number,
+      shadowW?: number
+    ): void => {
+      const p = gridToWorld(gx, gy);
+      const depth = Math.floor(gx + gy) + 10;
+
+      if (shadowW) {
+        const sh = this.add.image(p.x, p.y + TILE_HEIGHT / 2 + 8, 'soft_shadow');
+        sh.setDisplaySize(shadowW, shadowW * 0.52);
+        sh.setDepth(depth - 1);
+      }
+
+      const img = this.add.image(p.x, p.y + TILE_HEIGHT / 2 + 10, key);
+      const ratio = img.height / Math.max(1, img.width);
+      img.setDisplaySize(displayW, displayW * ratio);
+      img.setOrigin(0.5, anchorY);
+      img.setDepth(depth);
+    };
+
+    addPaintedProp(-0.6, 1.3, 'scenery_farmhouse', 235, 0.82, 225);
+    addPaintedProp(-1.8, 4.7, 'scenery_pond', 265, 0.62);
+
+    const borderTrees = [
+      [-2.3, -0.3, 128],
+      [1.2, -1.7, 120],
+      [6.4, -1.5, 126],
+      [10.4, 1.2, 130],
+      [10.7, 5.1, 124],
+      [9.9, 9.1, 128],
+      [1.0, 9.8, 122],
+      [5.2, 10.4, 126],
+      [-2.6, 7.6, 124],
+    ];
+    for (let i = 0; i < borderTrees.length; i++) {
+      const t = borderTrees[i];
+      addPaintedProp(t[0], t[1], 'b_tree', t[2], 0.86, t[2] * 0.72);
+    }
+  }
+
+  private redrawSelection(): void {
+    this.selectionGraphics.clear();
+    if (!this.selectedPlotTile) return;
+    const g = this.selectedPlotTile;
+    const p = gridToWorld(g.x, g.y);
+    const cx = p.x;
+    const cy = p.y + TILE_HEIGHT / 2;
+
+    this.selectionGraphics.lineStyle(3, 0xfff4b0, 0.95);
+    this.selectionGraphics.fillStyle(0xffffff, 0.14);
+    this.selectionGraphics.beginPath();
+    this.selectionGraphics.moveTo(cx, cy - TILE_HEIGHT / 2);
+    this.selectionGraphics.lineTo(cx + TILE_WIDTH / 2, cy);
+    this.selectionGraphics.lineTo(cx, cy + TILE_HEIGHT / 2);
+    this.selectionGraphics.lineTo(cx - TILE_WIDTH / 2, cy);
+    this.selectionGraphics.closePath();
+    this.selectionGraphics.fillPath();
+    this.selectionGraphics.strokePath();
+  }
+
+  private redrawPlacementGrid(): void {
+    this.gridOverlay.clear();
+    if (!this.placementKind) {
+      return;
+    }
+    this.gridOverlay.lineStyle(1.5, 0xffffff, 0.48);
+    for (let gx = 0; gx < GRID_SIZE; gx++) {
+      for (let gy = 0; gy < GRID_SIZE; gy++) {
+        const p = gridToWorld(gx, gy);
+        const cx = p.x;
+        const cy = p.y + TILE_HEIGHT / 2;
+        this.gridOverlay.beginPath();
+        this.gridOverlay.moveTo(cx, cy - TILE_HEIGHT / 2);
+        this.gridOverlay.lineTo(cx + TILE_WIDTH / 2, cy);
+        this.gridOverlay.lineTo(cx, cy + TILE_HEIGHT / 2);
+        this.gridOverlay.lineTo(cx - TILE_WIDTH / 2, cy);
+        this.gridOverlay.closePath();
+        this.gridOverlay.strokePath();
+      }
+    }
+  }
+
+  private setupInput(): void {
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      if (this.inputLocked) return;
+
+      if (this.input.pointer1.isDown && this.input.pointer2.isDown) {
+        this.isDragging = false;
+        this.lastPinchDist = Phaser.Math.Distance.Between(
+          this.input.pointer1.x,
+          this.input.pointer1.y,
+          this.input.pointer2.x,
+          this.input.pointer2.y
+        );
+        this.lastPinchZoom = this.cameras.main.zoom;
+        return;
+      }
+
+      this.isDragging = true;
+      this.dragMoved = false;
+      this.dragStartX = pointer.x;
+      this.dragStartY = pointer.y;
+      this.camStartX = this.cameras.main.scrollX;
+      this.camStartY = this.cameras.main.scrollY;
+    });
+
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      if (this.inputLocked) return;
+
+      if (this.input.pointer1.isDown && this.input.pointer2.isDown && this.lastPinchDist) {
+        const dist = Phaser.Math.Distance.Between(
+          this.input.pointer1.x,
+          this.input.pointer1.y,
+          this.input.pointer2.x,
+          this.input.pointer2.y
+        );
+        const scale = dist / this.lastPinchDist;
+        const nextZoom = Phaser.Math.Clamp(
+          this.lastPinchZoom * scale,
+          0.55 * this.dpr,
+          1.9 * this.dpr
+        );
+        this.cameras.main.setZoom(nextZoom);
+        this.dragMoved = true;
+        this.closePlotSelection();
+        return;
+      }
+
+      if (this.isDragging && pointer.isDown) {
+        const dx = pointer.x - this.dragStartX;
+        const dy = pointer.y - this.dragStartY;
+        const threshold = 8 * this.dpr;
+        if (Math.abs(dx) > threshold || Math.abs(dy) > threshold) {
+          if (!this.dragMoved) {
+            this.dragMoved = true;
+            this.closePlotSelection();
+          }
+        }
+        if (this.dragMoved) {
+          const z = this.cameras.main.zoom;
+          this.cameras.main.scrollX = this.camStartX - dx / z;
+          this.cameras.main.scrollY = this.camStartY - dy / z;
+          this.clampCamera();
+        }
+      }
+
+      if (this.placementKind) {
+        const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+        const g = worldToGrid(worldPoint.x, worldPoint.y);
+        if (isInGrid(g.x, g.y)) {
+          this.hoverTile = g;
+        } else {
+          this.hoverTile = null;
+        }
+        this.redrawHighlight();
+      }
+    });
+
+    this.input.on('pointerup', (pointer: Phaser.Input.Pointer) => {
+      if (this.inputLocked) return;
+
+      if (!this.input.pointer1.isDown || !this.input.pointer2.isDown) {
+        this.lastPinchDist = null;
+      }
+
+      if (this.isDragging && !this.dragMoved) {
+        this.handleTap(pointer);
+      }
+      this.isDragging = false;
+    });
+
+    this.input.on(
+      'wheel',
+      (
+        _pointer: Phaser.Input.Pointer,
+        _objs: Phaser.GameObjects.GameObject[],
+        _dx: number,
+        dy: number
+      ) => {
+        if (this.inputLocked) return;
+        const nextZoom = Phaser.Math.Clamp(
+          this.cameras.main.zoom + (dy > 0 ? -0.1 : 0.1) * this.dpr,
+          0.55 * this.dpr,
+          1.9 * this.dpr
+        );
+        this.cameras.main.setZoom(nextZoom);
+        this.closePlotSelection();
+      }
+    );
+  }
+
+  private closePlotSelection(): void {
+    if (this.selectedPlotTile) {
+      this.setSelectedPlot(null);
+      this.callbacks.onClosePlotMenu();
+    }
+  }
+
+  private clampCamera(): void {
+    const c = this.cameras.main;
+    c.scrollX = Phaser.Math.Clamp(c.scrollX, -980, 560);
+    c.scrollY = Phaser.Math.Clamp(c.scrollY, -460, 480);
+  }
+
+  private handleTap(pointer: Phaser.Input.Pointer): void {
+    const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+    const g = worldToGrid(worldPoint.x, worldPoint.y);
+    if (!isInGrid(g.x, g.y)) {
+      this.closePlotSelection();
+      return;
+    }
+
+    if (this.placementKind) {
+      const res = this.store.placeBuilding(this.placementKind, g.x, g.y);
+      if (res.ok) {
+        this.placementKind = null;
+        this.hoverTile = null;
+        this.redrawPlacementGrid();
+        this.redrawHighlight();
+        this.callbacks.onPlacementDone();
+      }
+      return;
+    }
+
+    const building = this.store.getBuildingAt(g.x, g.y);
+    if (!building) {
+      this.closePlotSelection();
+      return;
+    }
+
+    // Hay Day style crescent radial menu for plots (harvest with sickle / plant crop / growing timer)
+    if (building.kind === 'plot') {
+      const now = Date.now();
+      let mode: PlotMenuMode = 'plant';
+      if (building.plot) {
+        mode = now >= building.plot.readyAt ? 'harvest' : 'growing';
+      }
+      this.setSelectedPlot({ x: building.gx, y: building.gy });
+      const screen = this.gridToScreen(building.gx, building.gy);
+      this.callbacks.onOpenPlotMenu({
+        building,
+        mode,
+        screenX: screen.x,
+        screenY: screen.y,
+      });
+      return;
+    }
+
+    this.closePlotSelection();
+
+    const now = Date.now();
+    if (
+      (building.kind === 'chicken_pen' || building.kind === 'cow_pen') &&
+      building.animal &&
+      now >= building.animal.readyAt
+    ) {
+      this.store.collectAnimal(building.id);
+      return;
+    }
+
+    if (building.kind === 'bakery' && building.queue.length > 0 && now >= building.queue[0].readyAt) {
+      this.store.collectBakery(building.id);
+      return;
+    }
+
+    if (building.kind === 'order_board') {
+      this.callbacks.onOpenOrderBoard();
+      return;
+    }
+
+    if (building.kind === 'barn') {
+      this.callbacks.onOpenBarn();
+      return;
+    }
+
+    if (
+      building.kind === 'bakery' ||
+      building.kind === 'chicken_pen' ||
+      building.kind === 'cow_pen'
+    ) {
+      this.callbacks.onSelectBuilding(building);
+    }
+  }
+
+  private redrawHighlight(): void {
+    this.hoverGraphics.clear();
+    if (!this.placementKind || !this.hoverTile) {
+      return;
+    }
+    const g = this.hoverTile;
+    const p = gridToWorld(g.x, g.y);
+    const free = this.store.isTileFree(g.x, g.y);
+    const cx = p.x;
+    const cy = p.y + TILE_HEIGHT / 2;
+
+    this.hoverGraphics.fillStyle(free ? 0x57e344 : 0xf03e3e, 0.38);
+    this.hoverGraphics.lineStyle(2.5, free ? 0xffffff : 0xffccd2, 0.95);
+    this.hoverGraphics.beginPath();
+    this.hoverGraphics.moveTo(cx, cy - TILE_HEIGHT / 2);
+    this.hoverGraphics.lineTo(cx + TILE_WIDTH / 2, cy);
+    this.hoverGraphics.lineTo(cx, cy + TILE_HEIGHT / 2);
+    this.hoverGraphics.lineTo(cx - TILE_WIDTH / 2, cy);
+    this.hoverGraphics.closePath();
+    this.hoverGraphics.fillPath();
+    this.hoverGraphics.strokePath();
+  }
+
+  private resolveTextureKey(b: BuildingInstance, now: number): string {
+    if (b.kind === 'barn') return 'b_barn';
+    if (b.kind === 'bakery') return 'b_bakery';
+    if (b.kind === 'order_board') return 'b_order_board';
+    if (b.kind === 'chicken_pen') return 'b_chicken_pen';
+    if (b.kind === 'cow_pen') return 'b_cow_pen';
+    if (b.kind === 'tree') return 'b_tree';
+
+    if (!b.plot) return 'plot_empty';
+    const total = Math.max(1, b.plot.readyAt - b.plot.plantedAt);
+    const progress = (now - b.plot.plantedAt) / total;
+    if (progress < 0.65) {
+      return 'plot_sprout';
+    }
+    if (b.plot.cropId === 'wheat') return 'plot_wheat_ripe';
+    if (b.plot.cropId === 'strawberry') return 'plot_strawberry_ripe';
+    return 'plot_carrot_ripe';
+  }
+
+  private applySpriteSizing(
+    sprite: Phaser.GameObjects.Image,
+    spec: SpriteSpec
+  ): void {
+    const texW = sprite.texture.getSourceImage().width || 100;
+    const texH = sprite.texture.getSourceImage().height || 100;
+    const ratio = texH / Math.max(1, texW);
+    sprite.setDisplaySize(spec.displayWidth, spec.displayWidth * ratio);
+    sprite.setOrigin(0.5, spec.anchorY);
+  }
+
+  private syncBuildings(): void {
+    const state = this.store.getState();
+    const alive: Record<string, boolean> = {};
+    const now = Date.now();
+
+    for (let i = 0; i < state.buildings.length; i++) {
+      const b = state.buildings[i];
+      alive[b.id] = true;
+      const p = gridToWorld(b.gx, b.gy);
+      const texKey = this.resolveTextureKey(b, now);
+      const spec = getSpriteSpec(b.kind);
+      const depth = b.gx + b.gy + 12;
+
+      let vis = this.visuals[b.id];
+      if (!vis) {
+        let shadow: Phaser.GameObjects.Image | null = null;
+        if (spec.shadowW) {
+          shadow = this.add.image(
+            p.x,
+            p.y + TILE_HEIGHT / 2 + (spec.shadowY || 6),
+            'soft_shadow'
+          );
+          shadow.setDisplaySize(spec.shadowW, spec.shadowW * 0.5);
+          shadow.setDepth(depth - 1);
+        }
+
+        const sprite = this.add.image(p.x, p.y + TILE_HEIGHT / 2 + spec.offsetY, texKey);
+        this.applySpriteSizing(sprite, spec);
+        sprite.setDepth(depth);
+
+        const label = this.add.text(p.x, p.y - 14, '', {
+          fontFamily: '-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif',
+          fontSize: '20px',
+          fontStyle: 'bold',
+          color: '#ffffff',
+          backgroundColor: 'rgba(24, 24, 28, 0.78)',
+          padding: { x: 8, y: 3 },
+        });
+        label.setScale(SPRITE_SCALE);
+        label.setOrigin(0.5, 0.5);
+        label.setDepth(depth + 200);
+        label.setVisible(false);
+
+        const badge = this.add.text(p.x, p.y - 20, '', {
+          fontFamily: '-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif',
+          fontSize: '20px',
+          fontStyle: 'bold',
+          color: '#3f2311',
+          backgroundColor: '#ffe14d',
+          padding: { x: 8, y: 3 },
+        });
+        badge.setScale(SPRITE_SCALE);
+        badge.setOrigin(0.5, 0.5);
+        badge.setDepth(depth + 201);
+        badge.setVisible(false);
+
+        vis = { sprite, shadow, label, badge, currentTexture: texKey };
+        this.visuals[b.id] = vis;
+      } else {
+        vis.sprite.setPosition(p.x, p.y + TILE_HEIGHT / 2 + spec.offsetY);
+        vis.sprite.setDepth(depth);
+        if (vis.shadow) {
+          vis.shadow.setPosition(p.x, p.y + TILE_HEIGHT / 2 + (spec.shadowY || 6));
+          vis.shadow.setDepth(depth - 1);
+        }
+        if (vis.currentTexture !== texKey) {
+          vis.sprite.setTexture(texKey);
+          this.applySpriteSizing(vis.sprite, spec);
+          vis.currentTexture = texKey;
+        }
+      }
+    }
+
+    const existingIds = Object.keys(this.visuals);
+    for (let i = 0; i < existingIds.length; i++) {
+      const id = existingIds[i];
+      if (!alive[id]) {
+        this.visuals[id].sprite.destroy();
+        if (this.visuals[id].shadow) this.visuals[id].shadow!.destroy();
+        this.visuals[id].label.destroy();
+        this.visuals[id].badge.destroy();
+        delete this.visuals[id];
+      }
+    }
+
+    this.updateTimersAndTextures();
+  }
+
+  private updateTimersAndTextures(): void {
+    const state = this.store.getState();
+    const now = Date.now();
+
+    for (let i = 0; i < state.buildings.length; i++) {
+      const b = state.buildings[i];
+      const vis = this.visuals[b.id];
+      if (!vis) continue;
+
+      const texKey = this.resolveTextureKey(b, now);
+      if (vis.currentTexture !== texKey) {
+        vis.sprite.setTexture(texKey);
+        this.applySpriteSizing(vis.sprite, getSpriteSpec(b.kind));
+        vis.currentTexture = texKey;
+      }
+
+      if (b.kind === 'plot') {
+        // Keep ripe crops completely clean and organic like Hay Day (tap to open sickle crescent!)
+        vis.badge.setVisible(false);
+        if (!b.plot || now >= b.plot.readyAt) {
+          vis.label.setVisible(false);
+        } else {
+          vis.label.setText(formatSeconds(b.plot.readyAt - now));
+          vis.label.setY(vis.sprite.y - 24);
+          vis.label.setVisible(true);
+        }
+      } else if (b.kind === 'chicken_pen' || b.kind === 'cow_pen') {
+        if (!b.animal) {
+          vis.label.setVisible(false);
+          vis.badge.setText('Корм');
+          vis.badge.setY(vis.sprite.y - 44);
+          vis.badge.setVisible(true);
+        } else if (now >= b.animal.readyAt) {
+          vis.label.setVisible(false);
+          vis.badge.setText(b.kind === 'chicken_pen' ? 'Яйца ✓' : 'Молоко ✓');
+          vis.badge.setY(vis.sprite.y - 48);
+          vis.badge.setVisible(true);
+        } else {
+          vis.badge.setVisible(false);
+          vis.label.setText(formatSeconds(b.animal.readyAt - now));
+          vis.label.setY(vis.sprite.y - 44);
+          vis.label.setVisible(true);
+        }
+      } else if (b.kind === 'bakery') {
+        if (b.queue.length === 0) {
+          vis.label.setVisible(false);
+          vis.badge.setVisible(false);
+        } else if (now >= b.queue[0].readyAt) {
+          vis.label.setVisible(false);
+          vis.badge.setText('Хлеб ✓');
+          vis.badge.setY(vis.sprite.y - 98);
+          vis.badge.setVisible(true);
+        } else {
+          vis.badge.setVisible(false);
+          vis.label.setText(formatSeconds(b.queue[0].readyAt - now) + ' (' + b.queue.length + ')');
+          vis.label.setY(vis.sprite.y - 94);
+          vis.label.setVisible(true);
+        }
+      } else if (b.kind === 'order_board') {
+        const readyOrders = this.store.getReadyOrderCount();
+        vis.label.setVisible(false);
+        if (readyOrders > 0) {
+          vis.badge.setText('Заказы: ' + readyOrders);
+          vis.badge.setY(vis.sprite.y - 56);
+          vis.badge.setVisible(true);
+        } else {
+          vis.badge.setVisible(false);
+        }
+      } else {
+        vis.label.setVisible(false);
+        vis.badge.setVisible(false);
+      }
+    }
+  }
+
+  private spawnFloatingText(gx: number, gy: number, text: string, color: string): void {
+    const p = gridToWorld(gx, gy);
+    const t = this.add.text(p.x, p.y - 16, text, {
+      fontFamily: '-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif',
+      fontSize: '26px',
+      fontStyle: 'bold',
+      color,
+      stroke: '#2c190a',
+      strokeThickness: 6,
+    });
+    t.setScale(SPRITE_SCALE);
+    t.setOrigin(0.5, 0.5);
+    t.setDepth(1000);
+
+    this.tweens.add({
+      targets: t,
+      y: p.y - 66,
+      alpha: 0,
+      duration: 950,
+      ease: 'Cubic.easeOut',
+      onComplete: () => {
+        t.destroy();
+      },
+    });
+  }
+}

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Sun Farm" />
+    <meta name="theme-color" content="#8ec938" />
+    <title>Sun Farm</title>
+  </head>
+  <body>
+    <div id="game-root">
+      <div id="phaser-container"></div>
+
+      <!-- Hay Day style crisp HUD -->
+      <div id="hud-top">
+        <div class="hud-left">
+          <button type="button" class="hd-circle-btn" id="btn-orders" title="Заказы">
+            <svg viewBox="0 0 64 64" class="hd-icon">
+              <rect x="11" y="18" width="42" height="29" rx="4" fill="#ffe878" stroke="#85510a" stroke-width="3" />
+              <polyline points="12,20 32,36 52,20" fill="none" stroke="#85510a" stroke-width="3" stroke-linejoin="round" />
+            </svg>
+            <span class="action-badge" id="hud-orders-count">0</span>
+          </button>
+
+          <button type="button" class="hd-circle-btn hd-circle-sm" id="btn-reset" title="Настройки и меню">
+            <svg viewBox="0 0 64 64" class="hd-icon">
+              <circle cx="32" cy="32" r="13" fill="none" stroke="#85510a" stroke-width="6" />
+              <circle cx="32" cy="32" r="6" fill="#ffe878" stroke="#85510a" stroke-width="2.6" />
+              <path
+                d="M32 10 V17 M32 47 V54 M10 32 H17 M47 32 H54 M16 16 L21 21 M43 43 L48 48 M48 16 L43 21 M21 43 L16 48"
+                stroke="#85510a"
+                stroke-width="6"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Top-center Hay Day Blue Star + Cream-rimmed Navy XP Bar -->
+        <div class="hud-center">
+          <div class="xp-widget" title="Уровень и опыт">
+            <div class="star-badge">
+              <svg viewBox="0 0 48 48" width="48" height="48">
+                <defs>
+                  <linearGradient id="hdStarGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#9cf3ff" />
+                    <stop offset="55%" stop-color="#30b8ff" />
+                    <stop offset="100%" stop-color="#1378cc" />
+                  </linearGradient>
+                </defs>
+                <polygon
+                  points="24,2 30.5,15.5 45.5,17.5 34.5,28 37.5,43 24,35.5 10.5,43 13.5,28 2.5,17.5 17.5,15.5"
+                  fill="url(#hdStarGrad)"
+                  stroke="#133d66"
+                  stroke-width="3"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span class="star-level" id="hud-level">1</span>
+            </div>
+            <div class="xp-bar-shell">
+              <div class="xp-bar-inner">
+                <div class="xp-bar-fill" id="hud-xp-fill"></div>
+                <span class="xp-bar-label" id="hud-xp-text">12 / 40</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Top-right Hay Day clean Coins & Storage counters -->
+        <div class="hud-right">
+          <div class="hd-counters">
+            <div class="hd-counter-row" title="Монеты">
+              <span class="hd-counter-val" id="hud-coins">0</span>
+              <span class="coin-medallion"></span>
+            </div>
+            <div class="hd-counter-row hd-storage-row" id="btn-barn-top" title="Амбар">
+              <span class="hd-counter-val" id="hud-storage">0/40</span>
+              <span class="gem-medallion" aria-hidden="true">
+                <svg viewBox="0 0 32 32" width="24" height="24">
+                  <polygon
+                    points="16,2 29,11 16,30 3,11"
+                    fill="#eef8ff"
+                    stroke="#28527a"
+                    stroke-width="2.4"
+                    stroke-linejoin="round"
+                  />
+                  <polygon points="16,2 23,11 16,20 9,11" fill="#ffffff" />
+                  <polygon points="16,20 23,11 29,11 16,30" fill="#a8d8f0" />
+                </svg>
+              </span>
+            </div>
+          </div>
+
+          <button type="button" class="hd-circle-btn hd-plus-circle" id="btn-barn-plus" title="Расширить амбар">
+            <span class="hd-plus-sign">+</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Compact live inventory strip under top-left -->
+      <div id="hud-inventory"></div>
+
+      <!-- Placement mode banner -->
+      <div id="placement-banner" class="hidden">
+        <span id="placement-label">Выберите клетку</span>
+        <button type="button" class="btn-small btn-cancel" id="btn-cancel-build">Отмена</button>
+      </div>
+
+      <!-- Toast notifications -->
+      <div id="toast-container"></div>
+
+      <!-- Hay Day style Semi-Transparent Black Crescent Radial Menu for Plots -->
+      <div id="radial-menu" class="hidden"></div>
+
+      <!-- Dragged Sickle / Crop Ghost Icon that follows finger/cursor -->
+      <div id="drag-ghost" class="hidden"></div>
+
+      <!-- Bottom-left Hay Day round Shop (Cash Register) & Barn buttons -->
+      <div id="dock-left">
+        <button type="button" class="hd-circle-btn hd-circle-lg" id="btn-shop" title="Магазин построек">
+          <svg viewBox="0 0 64 64" class="hd-icon">
+            <rect x="13" y="34" width="38" height="17" rx="4" fill="#ffe878" stroke="#7d4a08" stroke-width="3" />
+            <polygon points="16,34 21,19 43,19 48,34" fill="#fff4a8" stroke="#7d4a08" stroke-width="3" stroke-linejoin="round" />
+            <rect x="24" y="11" width="16" height="9" rx="2" fill="#ffffff" stroke="#7d4a08" stroke-width="2.6" />
+            <circle cx="24" cy="26" r="2.2" fill="#7d4a08" />
+            <circle cx="32" cy="26" r="2.2" fill="#7d4a08" />
+            <circle cx="40" cy="26" r="2.2" fill="#7d4a08" />
+            <rect x="24" y="40" width="16" height="6" rx="2" fill="#d99a1e" stroke="#7d4a08" stroke-width="2" />
+          </svg>
+        </button>
+
+        <button type="button" class="hd-circle-btn" id="btn-barn" title="Амбар и склад">
+          <svg viewBox="0 0 64 64" class="hd-icon">
+            <circle cx="24" cy="24" r="8" fill="#f2352c" stroke="#5c2808" stroke-width="2.4" />
+            <ellipse cx="40" cy="23" rx="6.5" ry="9" fill="#ffd629" stroke="#5c2808" stroke-width="2.4" />
+            <circle cx="32" cy="20" r="7.5" fill="#52c433" stroke="#5c2808" stroke-width="2.4" />
+            <rect x="13" y="27" width="38" height="25" rx="4" fill="#d48a3b" stroke="#5c2808" stroke-width="3" />
+            <line x1="15" y1="36" x2="49" y2="36" stroke="#8c4f19" stroke-width="2.6" />
+            <line x1="15" y1="44" x2="49" y2="44" stroke="#8c4f19" stroke-width="2.6" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Bottom-right round action buttons (Bakery, Quick-Collect, Center) -->
+      <div id="dock-right">
+        <button type="button" class="hd-circle-btn" id="btn-bakery" title="Пекарня">
+          <svg viewBox="0 0 64 64" class="hd-icon">
+            <rect x="14" y="25" width="36" height="26" rx="5" fill="#f2b84b" stroke="#6b3808" stroke-width="3" />
+            <ellipse cx="26" cy="23" rx="10" ry="6" fill="#e0892b" stroke="#6b3808" stroke-width="2.4" />
+            <ellipse cx="38" cy="25" rx="10" ry="6" fill="#f2a841" stroke="#6b3808" stroke-width="2.4" />
+            <rect x="21" y="34" width="14" height="12" rx="3" fill="#ff7417" stroke="#6b3808" stroke-width="2.4" />
+            <circle cx="44" cy="40" r="4.5" fill="#e8382c" stroke="#6b3808" stroke-width="2.2" />
+          </svg>
+        </button>
+
+        <button type="button" class="hd-circle-btn hd-circle-lg" id="btn-center" title="Центр фермы">
+          <svg viewBox="0 0 64 64" class="hd-icon">
+            <circle cx="32" cy="34" r="18" fill="#88d640" stroke="#5c2808" stroke-width="2.6" />
+            <polygon points="32,14 48,28 16,28" fill="#e84935" stroke="#5c2808" stroke-width="2.6" stroke-linejoin="round" />
+            <rect x="21" y="28" width="22" height="18" fill="#fff4d6" stroke="#5c2808" stroke-width="2.6" />
+            <rect x="28" y="34" width="8" height="12" fill="#b8652c" stroke="#5c2808" stroke-width="2" />
+          </svg>
+          <span class="action-badge badge-green hidden" id="hud-ready-count">0</span>
+        </button>
+      </div>
+
+      <!-- Contextual popup for non-plot buildings (animal pens / bakery) -->
+      <div id="context-panel" class="hidden">
+        <div class="context-header">
+          <span id="context-title">Объект</span>
+          <button type="button" class="btn-close" id="btn-close-context">&times;</button>
+        </div>
+        <div id="context-body"></div>
+      </div>
+
+      <!-- Modal backdrop & panel (Shop / Orders / Barn / Menu) -->
+      <div id="modal-overlay" class="hidden">
+        <div id="modal-card">
+          <div class="modal-header">
+            <h2 id="modal-title">Окно</h2>
+            <button type="button" class="btn-close" id="btn-close-modal">&times;</button>
+          </div>
+          <div id="modal-body"></div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
