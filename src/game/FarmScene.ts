@@ -29,6 +29,8 @@ interface BuildingVisual {
   label: Phaser.GameObjects.Text;
   badge: Phaser.GameObjects.Text;
   currentTexture: string;
+  lastLabelText: string;
+  lastBadgeText: string;
 }
 
 interface SpriteSpec {
@@ -101,16 +103,24 @@ export class FarmScene extends Phaser.Scene {
   private selectedPlotTile: { x: number; y: number } | null = null;
   private inputLocked = false;
 
-  // Touch / drag state
-  private isDragging = false;
-  private dragMoved = false;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private camStartX = 0;
-  private camStartY = 0;
-  private lastPinchDist: number | null = null;
-  private lastPinchZoom = 1;
+  // Native DOM Touch & Mouse pan / pinch-zoom / inertia state (rock-solid on iPad iOS 12.3)
+  private isPanning = false;
+  private panMoved = false;
+  private panStartClientX = 0;
+  private panStartClientY = 0;
+  private panLastClientX = 0;
+  private panLastClientY = 0;
+  private panLastTime = 0;
+  private velWorldX = 0;
+  private velWorldY = 0;
 
+  private isPinching = false;
+  private pinchStartDist = 0;
+  private pinchStartZoom = 1;
+  private pinchWorldAnchorX = 0;
+  private pinchWorldAnchorY = 0;
+
+  private cleanupDomListeners?: () => void;
   private unsubscribeState?: () => void;
   private unsubscribeFloating?: () => void;
 
@@ -156,8 +166,11 @@ export class FarmScene extends Phaser.Scene {
   public setInputLocked(locked: boolean): void {
     this.inputLocked = locked;
     if (locked) {
-      this.isDragging = false;
-      this.dragMoved = false;
+      this.isPanning = false;
+      this.panMoved = false;
+      this.isPinching = false;
+      this.velWorldX = 0;
+      this.velWorldY = 0;
     }
   }
 
@@ -166,26 +179,45 @@ export class FarmScene extends Phaser.Scene {
     this.redrawSelection();
   }
 
+  private clientToCanvas(clientX: number, clientY: number): { x: number; y: number } | null {
+    if (!this.game || !this.game.canvas) return null;
+    const rect = this.game.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const scaleX = this.game.canvas.width / rect.width;
+    const scaleY = this.game.canvas.height / rect.height;
+    return {
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY,
+    };
+  }
+
+  private clientToWorld(clientX: number, clientY: number): { x: number; y: number } | null {
+    const pt = this.clientToCanvas(clientX, clientY);
+    if (!pt) return null;
+    const wp = this.cameras.main.getWorldPoint(pt.x, pt.y);
+    return { x: wp.x, y: wp.y };
+  }
+
   public gridToScreen(gx: number, gy: number): { x: number; y: number } {
     const cam = this.cameras.main;
+    const rect = this.game.canvas.getBoundingClientRect();
+    const scaleX = this.game.canvas.width / Math.max(1, rect.width);
+    const scaleY = this.game.canvas.height / Math.max(1, rect.height);
     const p = gridToWorld(gx, gy);
     const wx = p.x;
     const wy = p.y + TILE_HEIGHT / 2;
     const sx = (wx - cam.worldView.x) * cam.zoom;
     const sy = (wy - cam.worldView.y) * cam.zoom;
     return {
-      x: sx / this.dpr,
-      y: sy / this.dpr,
+      x: rect.left + sx / scaleX,
+      y: rect.top + sy / scaleY,
     };
   }
 
   public getGridAtScreen(clientX: number, clientY: number): { x: number; y: number } | null {
-    if (!this.game || !this.game.canvas) return null;
-    const rect = this.game.canvas.getBoundingClientRect();
-    const px = (clientX - rect.left) * this.dpr;
-    const py = (clientY - rect.top) * this.dpr;
-    const worldPoint = this.cameras.main.getWorldPoint(px, py);
-    const g = worldToGrid(worldPoint.x, worldPoint.y);
+    const wp = this.clientToWorld(clientX, clientY);
+    if (!wp) return null;
+    const g = worldToGrid(wp.x, wp.y);
     if (!isInGrid(g.x, g.y)) return null;
     return g;
   }
@@ -195,7 +227,6 @@ export class FarmScene extends Phaser.Scene {
     const cx = p.x;
     const cy = p.y + TILE_HEIGHT / 2;
 
-    // Animated sickle arc sweep across the crop
     const sickle = this.add.image(cx - 26, cy - 16, 'icon_sickle');
     sickle.setDisplaySize(54, 58);
     sickle.setDepth(950);
@@ -224,7 +255,6 @@ export class FarmScene extends Phaser.Scene {
     const cx = p.x;
     const cy = p.y + TILE_HEIGHT / 2 - 8;
 
-    // Little icon flying upward like Hay Day!
     const iconKey =
       cropId === 'wheat'
         ? 'icon_wheat'
@@ -248,7 +278,6 @@ export class FarmScene extends Phaser.Scene {
       },
     });
 
-    // Lightweight golden/crop sparkles (6 dots — super fast on iPad mini 4)
     const color =
       cropId === 'wheat' ? 0xffdc38 : cropId === 'strawberry' ? 0xff4545 : 0xff8a24;
     for (let i = 0; i < 6; i++) {
@@ -313,6 +342,8 @@ export class FarmScene extends Phaser.Scene {
   }
 
   public centerCamera(): void {
+    this.velWorldX = 0;
+    this.velWorldY = 0;
     const center = gridToWorld(GRID_SIZE / 2 - 0.6, GRID_SIZE / 2 - 1.3);
     this.cameras.main.centerOn(center.x, center.y - 26);
     const cssW = window.innerWidth;
@@ -325,10 +356,9 @@ export class FarmScene extends Phaser.Scene {
     generateProceduralTextures(this);
 
     this.cameras.main.setBackgroundColor('#8ec938');
-    this.input.addPointer(1);
 
-    // Seamless high-detail painterly meadow TileSprite (1 draw call — ultra fast on iPad mini 4!)
-    const meadow = this.add.tileSprite(0, 220, 3200, 2200, 'grass_meadow');
+    // Right-sized seamless painterly meadow TileSprite (covers full clamped camera with less GPU fill)
+    const meadow = this.add.tileSprite(0, 220, 2400, 1800, 'grass_meadow');
     meadow.setTileScale(0.55, 0.55);
     meadow.setDepth(-500);
 
@@ -344,7 +374,7 @@ export class FarmScene extends Phaser.Scene {
     this.hoverGraphics.setDepth(50);
 
     this.centerCamera();
-    this.setupInput();
+    this.setupNativeCameraInput();
     this.syncBuildings();
 
     this.unsubscribeState = this.store.onStateChange(() => {
@@ -360,14 +390,35 @@ export class FarmScene extends Phaser.Scene {
       delay: 500,
       loop: true,
       callback: () => {
-        this.updateTimersAndTextures();
+        if (!document.hidden) {
+          this.updateTimersAndTextures();
+        }
       },
     });
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      if (this.cleanupDomListeners) this.cleanupDomListeners();
       if (this.unsubscribeState) this.unsubscribeState();
       if (this.unsubscribeFloating) this.unsubscribeFloating();
     });
+  }
+
+  public update(_time: number, delta: number): void {
+    // Smooth momentum glide after touch/mouse swipe release
+    if (!this.isPanning && !this.isPinching && (this.velWorldX !== 0 || this.velWorldY !== 0)) {
+      const dt = Math.min(delta, 50) / 16.6667;
+      this.cameras.main.scrollX += this.velWorldX * dt;
+      this.cameras.main.scrollY += this.velWorldY * dt;
+      this.clampCamera();
+
+      const decay = Math.pow(0.88, dt);
+      this.velWorldX *= decay;
+      this.velWorldY *= decay;
+      if (Math.abs(this.velWorldX) < 0.08 && Math.abs(this.velWorldY) < 0.08) {
+        this.velWorldX = 0;
+        this.velWorldY = 0;
+      }
+    }
   }
 
   private placeScenicLandmarks(): void {
@@ -457,113 +508,246 @@ export class FarmScene extends Phaser.Scene {
     }
   }
 
-  private setupInput(): void {
-    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      if (this.inputLocked) return;
+  // Direct DOM Touch + Mouse camera controller:
+  // Works reliably on iPad mini 4 (iOS 12.3 Safari) where Pointer Events don't exist
+  // and touch-action:none is incomplete without passive:false preventDefault().
+  private setupNativeCameraInput(): void {
+    const canvas = this.game.canvas;
+    const minZoom = 0.52 * this.dpr;
+    const maxZoom = 1.9 * this.dpr;
 
-      if (this.input.pointer1.isDown && this.input.pointer2.isDown) {
-        this.isDragging = false;
-        this.lastPinchDist = Phaser.Math.Distance.Between(
-          this.input.pointer1.x,
-          this.input.pointer1.y,
-          this.input.pointer2.x,
-          this.input.pointer2.y
-        );
-        this.lastPinchZoom = this.cameras.main.zoom;
-        return;
-      }
+    const getCssToCanvasScale = (): { sx: number; sy: number } => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        sx: canvas.width / Math.max(1, rect.width),
+        sy: canvas.height / Math.max(1, rect.height),
+      };
+    };
 
-      this.isDragging = true;
-      this.dragMoved = false;
-      this.dragStartX = pointer.x;
-      this.dragStartY = pointer.y;
-      this.camStartX = this.cameras.main.scrollX;
-      this.camStartY = this.cameras.main.scrollY;
-    });
+    const beginPan = (clientX: number, clientY: number): void => {
+      this.isPanning = true;
+      this.isPinching = false;
+      this.panMoved = false;
+      this.panStartClientX = clientX;
+      this.panStartClientY = clientY;
+      this.panLastClientX = clientX;
+      this.panLastClientY = clientY;
+      this.panLastTime = Date.now();
+      this.velWorldX = 0;
+      this.velWorldY = 0;
+    };
 
-    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
-      if (this.inputLocked) return;
-
-      if (this.input.pointer1.isDown && this.input.pointer2.isDown && this.lastPinchDist) {
-        const dist = Phaser.Math.Distance.Between(
-          this.input.pointer1.x,
-          this.input.pointer1.y,
-          this.input.pointer2.x,
-          this.input.pointer2.y
-        );
-        const scale = dist / this.lastPinchDist;
-        const nextZoom = Phaser.Math.Clamp(
-          this.lastPinchZoom * scale,
-          0.55 * this.dpr,
-          1.9 * this.dpr
-        );
-        this.cameras.main.setZoom(nextZoom);
-        this.dragMoved = true;
+    const movePan = (clientX: number, clientY: number): void => {
+      const totalDx = clientX - this.panStartClientX;
+      const totalDy = clientY - this.panStartClientY;
+      if (!this.panMoved && Math.abs(totalDx) + Math.abs(totalDy) > 10) {
+        this.panMoved = true;
         this.closePlotSelection();
+      }
+
+      if (this.panMoved) {
+        const stepDx = clientX - this.panLastClientX;
+        const stepDy = clientY - this.panLastClientY;
+        const { sx, sy } = getCssToCanvasScale();
+        const z = this.cameras.main.zoom;
+        const worldDx = (-stepDx * sx) / z;
+        const worldDy = (-stepDy * sy) / z;
+
+        this.cameras.main.scrollX += worldDx;
+        this.cameras.main.scrollY += worldDy;
+        this.clampCamera();
+
+        const now = Date.now();
+        const dt = Math.max(8, now - this.panLastTime);
+        const norm = 16.6667 / dt;
+        // Blend velocity for smooth iOS-like momentum
+        this.velWorldX = this.velWorldX * 0.45 + worldDx * norm * 0.55;
+        this.velWorldY = this.velWorldY * 0.45 + worldDy * norm * 0.55;
+        this.panLastTime = now;
+      }
+
+      this.panLastClientX = clientX;
+      this.panLastClientY = clientY;
+    };
+
+    const beginPinch = (t1: Touch, t2: Touch): void => {
+      this.isPinching = true;
+      this.isPanning = false;
+      this.panMoved = true;
+      this.velWorldX = 0;
+      this.velWorldY = 0;
+      this.closePlotSelection();
+
+      const dx = t2.clientX - t1.clientX;
+      const dy = t2.clientY - t1.clientY;
+      this.pinchStartDist = Math.max(10, Math.sqrt(dx * dx + dy * dy));
+      this.pinchStartZoom = this.cameras.main.zoom;
+
+      const midX = (t1.clientX + t2.clientX) * 0.5;
+      const midY = (t1.clientY + t2.clientY) * 0.5;
+      const anchor = this.clientToWorld(midX, midY);
+      if (anchor) {
+        this.pinchWorldAnchorX = anchor.x;
+        this.pinchWorldAnchorY = anchor.y;
+      }
+    };
+
+    const movePinch = (t1: Touch, t2: Touch): void => {
+      const dx = t2.clientX - t1.clientX;
+      const dy = t2.clientY - t1.clientY;
+      const dist = Math.max(10, Math.sqrt(dx * dx + dy * dy));
+      const nextZoom = Phaser.Math.Clamp(
+        this.pinchStartZoom * (dist / this.pinchStartDist),
+        minZoom,
+        maxZoom
+      );
+
+      const cam = this.cameras.main;
+      cam.setZoom(nextZoom);
+
+      // Keep the world point under the two fingers anchored while zooming
+      const midX = (t1.clientX + t2.clientX) * 0.5;
+      const midY = (t1.clientY + t2.clientY) * 0.5;
+      const after = this.clientToWorld(midX, midY);
+      if (after) {
+        cam.scrollX += this.pinchWorldAnchorX - after.x;
+        cam.scrollY += this.pinchWorldAnchorY - after.y;
+        this.clampCamera();
+      }
+    };
+
+    const updatePlacementHover = (clientX: number, clientY: number): void => {
+      if (!this.placementKind) return;
+      const g = this.getGridAtScreen(clientX, clientY);
+      this.hoverTile = g;
+      this.redrawHighlight();
+    };
+
+    // --- TOUCH EVENTS (iPad mini / iOS 12.3 Safari) ---
+    const onTouchStart = (e: TouchEvent): void => {
+      if (this.inputLocked) return;
+      e.preventDefault();
+      if (e.touches.length >= 2) {
+        beginPinch(e.touches[0], e.touches[1]);
+      } else if (e.touches.length === 1) {
+        beginPan(e.touches[0].clientX, e.touches[0].clientY);
+        updatePlacementHover(e.touches[0].clientX, e.touches[0].clientY);
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent): void => {
+      if (this.inputLocked) return;
+      e.preventDefault();
+      if (e.touches.length >= 2) {
+        if (!this.isPinching) {
+          beginPinch(e.touches[0], e.touches[1]);
+        } else {
+          movePinch(e.touches[0], e.touches[1]);
+        }
+      } else if (e.touches.length === 1 && this.isPanning) {
+        movePan(e.touches[0].clientX, e.touches[0].clientY);
+        updatePlacementHover(e.touches[0].clientX, e.touches[0].clientY);
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent): void => {
+      if (this.inputLocked) return;
+      e.preventDefault();
+      if (e.touches.length >= 2) {
+        beginPinch(e.touches[0], e.touches[1]);
+        return;
+      }
+      if (e.touches.length === 1) {
+        // Transition smoothly from 2-finger pinch to 1-finger pan without jumping
+        beginPan(e.touches[0].clientX, e.touches[0].clientY);
+        this.panMoved = true;
         return;
       }
 
-      if (this.isDragging && pointer.isDown) {
-        const dx = pointer.x - this.dragStartX;
-        const dy = pointer.y - this.dragStartY;
-        const threshold = 8 * this.dpr;
-        if (Math.abs(dx) > threshold || Math.abs(dy) > threshold) {
-          if (!this.dragMoved) {
-            this.dragMoved = true;
-            this.closePlotSelection();
-          }
+      // All fingers lifted
+      if (this.isPanning && !this.panMoved && e.changedTouches.length > 0) {
+        const t = e.changedTouches[0];
+        this.velWorldX = 0;
+        this.velWorldY = 0;
+        this.handleTapAtClient(t.clientX, t.clientY);
+      } else if (Date.now() - this.panLastTime > 90) {
+        // Finger paused before lifting — don't glide
+        this.velWorldX = 0;
+        this.velWorldY = 0;
+      }
+      this.isPanning = false;
+      this.isPinching = false;
+    };
+
+    // --- MOUSE & WHEEL EVENTS (Desktop) ---
+    const onMouseDown = (e: MouseEvent): void => {
+      if (this.inputLocked || e.button !== 0) return;
+      beginPan(e.clientX, e.clientY);
+    };
+
+    const onMouseMove = (e: MouseEvent): void => {
+      if (this.inputLocked) return;
+      if (this.isPanning) {
+        movePan(e.clientX, e.clientY);
+      }
+      updatePlacementHover(e.clientX, e.clientY);
+    };
+
+    const onMouseUp = (e: MouseEvent): void => {
+      if (this.inputLocked) return;
+      if (this.isPanning) {
+        if (!this.panMoved) {
+          this.velWorldX = 0;
+          this.velWorldY = 0;
+          this.handleTapAtClient(e.clientX, e.clientY);
+        } else if (Date.now() - this.panLastTime > 90) {
+          this.velWorldX = 0;
+          this.velWorldY = 0;
         }
-        if (this.dragMoved) {
-          const z = this.cameras.main.zoom;
-          this.cameras.main.scrollX = this.camStartX - dx / z;
-          this.cameras.main.scrollY = this.camStartY - dy / z;
+      }
+      this.isPanning = false;
+    };
+
+    const onWheel = (e: WheelEvent): void => {
+      if (this.inputLocked) return;
+      e.preventDefault();
+      const before = this.clientToWorld(e.clientX, e.clientY);
+      const nextZoom = Phaser.Math.Clamp(
+        this.cameras.main.zoom + (e.deltaY > 0 ? -0.1 : 0.1) * this.dpr,
+        minZoom,
+        maxZoom
+      );
+      this.cameras.main.setZoom(nextZoom);
+      if (before) {
+        const after = this.clientToWorld(e.clientX, e.clientY);
+        if (after) {
+          this.cameras.main.scrollX += before.x - after.x;
+          this.cameras.main.scrollY += before.y - after.y;
           this.clampCamera();
         }
       }
+      this.closePlotSelection();
+    };
 
-      if (this.placementKind) {
-        const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-        const g = worldToGrid(worldPoint.x, worldPoint.y);
-        if (isInGrid(g.x, g.y)) {
-          this.hoverTile = g;
-        } else {
-          this.hoverTile = null;
-        }
-        this.redrawHighlight();
-      }
-    });
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onTouchEnd, { passive: false });
+    canvas.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    canvas.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
 
-    this.input.on('pointerup', (pointer: Phaser.Input.Pointer) => {
-      if (this.inputLocked) return;
-
-      if (!this.input.pointer1.isDown || !this.input.pointer2.isDown) {
-        this.lastPinchDist = null;
-      }
-
-      if (this.isDragging && !this.dragMoved) {
-        this.handleTap(pointer);
-      }
-      this.isDragging = false;
-    });
-
-    this.input.on(
-      'wheel',
-      (
-        _pointer: Phaser.Input.Pointer,
-        _objs: Phaser.GameObjects.GameObject[],
-        _dx: number,
-        dy: number
-      ) => {
-        if (this.inputLocked) return;
-        const nextZoom = Phaser.Math.Clamp(
-          this.cameras.main.zoom + (dy > 0 ? -0.1 : 0.1) * this.dpr,
-          0.55 * this.dpr,
-          1.9 * this.dpr
-        );
-        this.cameras.main.setZoom(nextZoom);
-        this.closePlotSelection();
-      }
-    );
+    this.cleanupDomListeners = () => {
+      canvas.removeEventListener('touchstart', onTouchStart);
+      canvas.removeEventListener('touchmove', onTouchMove);
+      canvas.removeEventListener('touchend', onTouchEnd);
+      canvas.removeEventListener('touchcancel', onTouchEnd);
+      canvas.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      canvas.removeEventListener('wheel', onWheel);
+    };
   }
 
   private closePlotSelection(): void {
@@ -579,10 +763,9 @@ export class FarmScene extends Phaser.Scene {
     c.scrollY = Phaser.Math.Clamp(c.scrollY, -460, 480);
   }
 
-  private handleTap(pointer: Phaser.Input.Pointer): void {
-    const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-    const g = worldToGrid(worldPoint.x, worldPoint.y);
-    if (!isInGrid(g.x, g.y)) {
+  private handleTapAtClient(clientX: number, clientY: number): void {
+    const g = this.getGridAtScreen(clientX, clientY);
+    if (!g) {
       this.closePlotSelection();
       return;
     }
@@ -605,7 +788,6 @@ export class FarmScene extends Phaser.Scene {
       return;
     }
 
-    // Hay Day style crescent radial menu for plots (harvest with sickle / plant crop / growing timer)
     if (building.kind === 'plot') {
       const now = Date.now();
       let mode: PlotMenuMode = 'plant';
@@ -768,7 +950,15 @@ export class FarmScene extends Phaser.Scene {
         badge.setDepth(depth + 201);
         badge.setVisible(false);
 
-        vis = { sprite, shadow, label, badge, currentTexture: texKey };
+        vis = {
+          sprite,
+          shadow,
+          label,
+          badge,
+          currentTexture: texKey,
+          lastLabelText: '',
+          lastBadgeText: '',
+        };
         this.visuals[b.id] = vis;
       } else {
         vis.sprite.setPosition(p.x, p.y + TILE_HEIGHT / 2 + spec.offsetY);
@@ -800,6 +990,32 @@ export class FarmScene extends Phaser.Scene {
     this.updateTimersAndTextures();
   }
 
+  private setLabelCached(vis: BuildingVisual, text: string, y: number): void {
+    if (vis.lastLabelText !== text) {
+      vis.label.setText(text);
+      vis.lastLabelText = text;
+    }
+    if (vis.label.y !== y) {
+      vis.label.setY(y);
+    }
+    if (!vis.label.visible) {
+      vis.label.setVisible(true);
+    }
+  }
+
+  private setBadgeCached(vis: BuildingVisual, text: string, y: number): void {
+    if (vis.lastBadgeText !== text) {
+      vis.badge.setText(text);
+      vis.lastBadgeText = text;
+    }
+    if (vis.badge.y !== y) {
+      vis.badge.setY(y);
+    }
+    if (!vis.badge.visible) {
+      vis.badge.setVisible(true);
+    }
+  }
+
   private updateTimersAndTextures(): void {
     const state = this.store.getState();
     const now = Date.now();
@@ -817,60 +1033,53 @@ export class FarmScene extends Phaser.Scene {
       }
 
       if (b.kind === 'plot') {
-        // Keep ripe crops completely clean and organic like Hay Day (tap to open sickle crescent!)
-        vis.badge.setVisible(false);
+        if (vis.badge.visible) vis.badge.setVisible(false);
         if (!b.plot || now >= b.plot.readyAt) {
-          vis.label.setVisible(false);
+          if (vis.label.visible) vis.label.setVisible(false);
         } else {
-          vis.label.setText(formatSeconds(b.plot.readyAt - now));
-          vis.label.setY(vis.sprite.y - 24);
-          vis.label.setVisible(true);
+          this.setLabelCached(vis, formatSeconds(b.plot.readyAt - now), vis.sprite.y - 24);
         }
       } else if (b.kind === 'chicken_pen' || b.kind === 'cow_pen') {
         if (!b.animal) {
-          vis.label.setVisible(false);
-          vis.badge.setText('Корм');
-          vis.badge.setY(vis.sprite.y - 44);
-          vis.badge.setVisible(true);
+          if (vis.label.visible) vis.label.setVisible(false);
+          this.setBadgeCached(vis, 'Корм', vis.sprite.y - 44);
         } else if (now >= b.animal.readyAt) {
-          vis.label.setVisible(false);
-          vis.badge.setText(b.kind === 'chicken_pen' ? 'Яйца ✓' : 'Молоко ✓');
-          vis.badge.setY(vis.sprite.y - 48);
-          vis.badge.setVisible(true);
+          if (vis.label.visible) vis.label.setVisible(false);
+          this.setBadgeCached(
+            vis,
+            b.kind === 'chicken_pen' ? 'Яйца ✓' : 'Молоко ✓',
+            vis.sprite.y - 48
+          );
         } else {
-          vis.badge.setVisible(false);
-          vis.label.setText(formatSeconds(b.animal.readyAt - now));
-          vis.label.setY(vis.sprite.y - 44);
-          vis.label.setVisible(true);
+          if (vis.badge.visible) vis.badge.setVisible(false);
+          this.setLabelCached(vis, formatSeconds(b.animal.readyAt - now), vis.sprite.y - 44);
         }
       } else if (b.kind === 'bakery') {
         if (b.queue.length === 0) {
-          vis.label.setVisible(false);
-          vis.badge.setVisible(false);
+          if (vis.label.visible) vis.label.setVisible(false);
+          if (vis.badge.visible) vis.badge.setVisible(false);
         } else if (now >= b.queue[0].readyAt) {
-          vis.label.setVisible(false);
-          vis.badge.setText('Хлеб ✓');
-          vis.badge.setY(vis.sprite.y - 98);
-          vis.badge.setVisible(true);
+          if (vis.label.visible) vis.label.setVisible(false);
+          this.setBadgeCached(vis, 'Хлеб ✓', vis.sprite.y - 98);
         } else {
-          vis.badge.setVisible(false);
-          vis.label.setText(formatSeconds(b.queue[0].readyAt - now) + ' (' + b.queue.length + ')');
-          vis.label.setY(vis.sprite.y - 94);
-          vis.label.setVisible(true);
+          if (vis.badge.visible) vis.badge.setVisible(false);
+          this.setLabelCached(
+            vis,
+            formatSeconds(b.queue[0].readyAt - now) + ' (' + b.queue.length + ')',
+            vis.sprite.y - 94
+          );
         }
       } else if (b.kind === 'order_board') {
         const readyOrders = this.store.getReadyOrderCount();
-        vis.label.setVisible(false);
+        if (vis.label.visible) vis.label.setVisible(false);
         if (readyOrders > 0) {
-          vis.badge.setText('Заказы: ' + readyOrders);
-          vis.badge.setY(vis.sprite.y - 56);
-          vis.badge.setVisible(true);
-        } else {
+          this.setBadgeCached(vis, 'Заказы: ' + readyOrders, vis.sprite.y - 56);
+        } else if (vis.badge.visible) {
           vis.badge.setVisible(false);
         }
       } else {
-        vis.label.setVisible(false);
-        vis.badge.setVisible(false);
+        if (vis.label.visible) vis.label.setVisible(false);
+        if (vis.badge.visible) vis.badge.setVisible(false);
       }
     }
   }

@@ -5,8 +5,21 @@ import { GameStore } from './game/store';
 import type { BuildableKind, CropId } from './game/types';
 import { HudController } from './ui/hud';
 
-// Render at native Retina resolution capped at 2x for crisp sprites on iPad mini 4 (iOS 12)
-const DPR = Math.min(window.devicePixelRatio || 1, 2);
+// Cap DPR to 1.5 on touch devices (e.g. iPad mini 4 Retina 2048x1536 -> 44% fewer pixels,
+// still razor-sharp at 326 PPI) and 2.0 on desktop.
+const IS_TOUCH =
+  'ontouchstart' in window ||
+  (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+const MAX_DPR = IS_TOUCH ? 1.5 : 2;
+const DPR = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+
+// Prevent iOS 12 Safari from intercepting 2-finger pinch gestures as page zoom
+const preventGesture = (e: Event): void => {
+  e.preventDefault();
+};
+document.addEventListener('gesturestart', preventGesture, { passive: false });
+document.addEventListener('gesturechange', preventGesture, { passive: false });
+document.addEventListener('gestureend', preventGesture, { passive: false });
 
 const store = new GameStore();
 let sceneRef: FarmScene | null = null;
@@ -74,11 +87,18 @@ sceneRef = new FarmScene(
 
 const container = document.getElementById('phaser-container') as HTMLElement;
 
+// Phaser.AUTO uses WebGL 1.0 GPU acceleration on iPad mini 4 (PowerVR GX6450)
+// and falls back to Canvas automatically if WebGL is unavailable.
 const config: Phaser.Types.Core.GameConfig = {
-  type: Phaser.CANVAS,
+  type: Phaser.AUTO,
   parent: container,
   backgroundColor: '#8ec938',
+  banner: false,
+  disableContextMenu: true,
   roundPixels: true,
+  audio: {
+    noAudio: true,
+  },
   scale: {
     mode: Phaser.Scale.NONE,
     width: Math.floor(window.innerWidth * DPR),
@@ -93,6 +113,8 @@ const config: Phaser.Types.Core.GameConfig = {
     antialias: true,
     pixelArt: false,
     transparent: false,
+    powerPreference: 'default',
+    batchSize: 512,
   },
   scene: [sceneRef],
 };
@@ -110,9 +132,20 @@ function syncCanvasCssSize(): void {
 }
 
 syncCanvasCssSize();
-window.addEventListener('resize', () => {
-  syncCanvasCssSize();
-});
+
+let resizeTimer: number | null = null;
+const scheduleResize = (): void => {
+  if (resizeTimer !== null) {
+    window.clearTimeout(resizeTimer);
+  }
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = null;
+    syncCanvasCssSize();
+  }, 120);
+};
+
+window.addEventListener('resize', scheduleResize);
+window.addEventListener('orientationchange', scheduleResize);
 
 // Persist immediately when switching tabs / locking iPad screen
 document.addEventListener('visibilitychange', () => {

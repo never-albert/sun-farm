@@ -117,6 +117,14 @@ export class HudController {
   private activePlotMenu: PlotMenuPayload | null = null;
   private tickTimer: number | null = null;
 
+  // Cached HUD DOM nodes to prevent innerHTML thrashing on iOS 12
+  private invChipTexts: Partial<Record<ItemId, HTMLElement>> = {};
+  private lastInvValues: Partial<Record<ItemId, number>> = {};
+  private lastReadyHarvest = -1;
+  private lastReadyOrders = -1;
+  private growingTimeEl: HTMLElement | null = null;
+  private growingFillEl: HTMLElement | null = null;
+
   // Tactile drag-swipe tool state (supports Mouse + Touch for iOS 12 Safari)
   private dragTool: DragTool | null = null;
   private dragStartX = 0;
@@ -127,6 +135,7 @@ export class HudController {
   constructor(store: GameStore, callbacks: HudCallbacks) {
     this.store = store;
     this.callbacks = callbacks;
+    this.initInventoryStrip();
     this.bindEvents();
     this.bindGlobalDragListeners();
 
@@ -145,14 +154,36 @@ export class HudController {
     });
 
     this.tickTimer = window.setInterval(() => {
+      if (document.hidden) return;
       this.updateReadyBadges();
       if (this.selectedBuildingId) {
         this.renderContextPanel();
       }
       if (this.activePlotMenu && this.activePlotMenu.mode === 'growing') {
-        this.renderPlotMenu();
+        this.updateGrowingBubbleInPlace();
       }
     }, 500);
+  }
+
+  private initInventoryStrip(): void {
+    const strip = el('hud-inventory');
+    strip.innerHTML = '';
+    for (let i = 0; i < ITEM_ORDER.length; i++) {
+      const id = ITEM_ORDER[i];
+      const def = ITEMS[id];
+      const chip = document.createElement('div');
+      chip.className = 'inv-chip';
+      const dot = document.createElement('span');
+      dot.className = 'inv-dot';
+      dot.style.backgroundColor = def.color;
+      const txt = document.createElement('span');
+      txt.textContent = def.shortName + ' 0';
+      chip.appendChild(dot);
+      chip.appendChild(txt);
+      strip.appendChild(chip);
+      this.invChipTexts[id] = txt;
+      this.lastInvValues[id] = -1;
+    }
   }
 
   public destroy(): void {
@@ -337,10 +368,36 @@ export class HudController {
 
   public closePlotMenu(): void {
     this.activePlotMenu = null;
+    this.growingTimeEl = null;
+    this.growingFillEl = null;
     const radial = el('radial-menu');
     radial.classList.add('hidden');
     radial.innerHTML = '';
     this.callbacks.onClearPlotSelection();
+  }
+
+  private updateGrowingBubbleInPlace(): void {
+    if (!this.activePlotMenu || this.activePlotMenu.mode !== 'growing') return;
+    const b = this.store.getBuildingById(this.activePlotMenu.building.id);
+    if (!b || !b.plot) {
+      this.closePlotMenu();
+      return;
+    }
+    const now = Date.now();
+    if (now >= b.plot.readyAt) {
+      this.activePlotMenu.mode = 'harvest';
+      this.renderPlotMenu();
+      return;
+    }
+    const total = Math.max(1, b.plot.readyAt - b.plot.plantedAt);
+    const elapsed = Math.max(0, Math.min(total, now - b.plot.plantedAt));
+    const pct = Math.round((elapsed / total) * 100);
+    if (this.growingTimeEl) {
+      this.growingTimeEl.textContent = 'Осталось: ' + formatSec(b.plot.readyAt - now);
+    }
+    if (this.growingFillEl) {
+      this.growingFillEl.style.width = pct + '%';
+    }
   }
 
   private renderPlotMenu(): void {
@@ -394,9 +451,14 @@ export class HudController {
         '<div class="growing-track"><div class="growing-fill" style="width:' +
         pct +
         '%"></div></div>';
+      this.growingTimeEl = bubble.querySelector('.growing-time');
+      this.growingFillEl = bubble.querySelector('.growing-fill');
       radial.appendChild(bubble);
       return;
     }
+
+    this.growingTimeEl = null;
+    this.growingFillEl = null;
 
     const wrap = document.createElement('div');
     wrap.className = 'crescent-wrap';
@@ -583,21 +645,27 @@ export class HudController {
 
   private updateReadyBadges(): void {
     const readyHarvest = this.store.getReadyHarvestCount();
-    const readyEl = el('hud-ready-count');
-    readyEl.textContent = String(readyHarvest);
-    if (readyHarvest > 0) {
-      readyEl.classList.remove('hidden');
-    } else {
-      readyEl.classList.add('hidden');
+    if (readyHarvest !== this.lastReadyHarvest) {
+      this.lastReadyHarvest = readyHarvest;
+      const readyEl = el('hud-ready-count');
+      readyEl.textContent = String(readyHarvest);
+      if (readyHarvest > 0) {
+        readyEl.classList.remove('hidden');
+      } else {
+        readyEl.classList.add('hidden');
+      }
     }
 
     const readyOrders = this.store.getReadyOrderCount();
-    const ordEl = el('hud-orders-count');
-    ordEl.textContent = String(readyOrders);
-    if (readyOrders > 0) {
-      ordEl.classList.remove('hidden');
-    } else {
-      ordEl.classList.add('hidden');
+    if (readyOrders !== this.lastReadyOrders) {
+      this.lastReadyOrders = readyOrders;
+      const ordEl = el('hud-orders-count');
+      ordEl.textContent = String(readyOrders);
+      if (readyOrders > 0) {
+        ordEl.classList.remove('hidden');
+      } else {
+        ordEl.classList.add('hidden');
+      }
     }
   }
 
@@ -655,22 +723,16 @@ export class HudController {
 
     this.updateReadyBadges();
 
-    const strip = el('hud-inventory');
-    strip.innerHTML = '';
     for (let i = 0; i < ITEM_ORDER.length; i++) {
       const id = ITEM_ORDER[i];
-      const def = ITEMS[id];
       const qty = state.inventory[id] || 0;
-      const chip = document.createElement('div');
-      chip.className = 'inv-chip';
-      const dot = document.createElement('span');
-      dot.className = 'inv-dot';
-      dot.style.backgroundColor = def.color;
-      const txt = document.createElement('span');
-      txt.textContent = def.shortName + ' ' + qty;
-      chip.appendChild(dot);
-      chip.appendChild(txt);
-      strip.appendChild(chip);
+      if (this.lastInvValues[id] !== qty) {
+        this.lastInvValues[id] = qty;
+        const txt = this.invChipTexts[id];
+        if (txt) {
+          txt.textContent = ITEMS[id].shortName + ' ' + qty;
+        }
+      }
     }
   }
 

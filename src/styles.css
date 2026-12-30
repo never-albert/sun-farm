@@ -20,10 +20,15 @@ body {
 }
 
 #game-root {
-  position: relative;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
   width: 100%;
   height: 100%;
   overflow: hidden;
+  touch-action: none;
 }
 
 #phaser-container {
@@ -62,6 +67,8 @@ body {
   padding-top: calc(10px + env(safe-area-inset-top));
   pointer-events: none;
   z-index: 20;
+  -webkit-transform: translate3d(0, 0, 0);
+  transform: translate3d(0, 0, 0);
 }
 
 .hud-left,
@@ -534,6 +541,8 @@ body {
   align-items: flex-end;
   z-index: 22;
   padding-bottom: env(safe-area-inset-bottom);
+  -webkit-transform: translate3d(0, 0, 0);
+  transform: translate3d(0, 0, 0);
 }
 
 #dock-left .hd-circle-btn {
@@ -551,6 +560,8 @@ body {
   align-items: flex-end;
   z-index: 22;
   padding-bottom: env(safe-area-inset-bottom);
+  -webkit-transform: translate3d(0, 0, 0);
+  transform: translate3d(0, 0, 0);
 }
 
 #dock-right .hd-circle-btn {
